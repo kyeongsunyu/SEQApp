@@ -4,6 +4,7 @@
 
 #include <windows.h>
 #include <stdio.h>
+#include <string.h>
 
 #pragma pack(push)  /* push current alignment to stack */
 #pragma pack(1)     /* set alignment to 1 byte boundary */
@@ -419,6 +420,8 @@ enum SCANTRIGGER_STATE
 	SCANTRIGGER_OUTPUT_TEST = 9,   // driving the trigger pin directly, for a scope
 	SCANTRIGGER_RETURN      = 10,  // going back to the scan start position
 	SCANTRIGGER_WAIT_RETURN = 11,  // waiting for that move to finish
+	SCANTRIGGER_WAIT_VISION = 12,  // at the start position, waiting for the
+	                               // MMI's VISION to be ready for the lines
 };
 //-------------------------------//
 // Line scan trigger recipe. Positions are absolute machine coordinates in mm.
@@ -511,6 +514,78 @@ using _scantriggerdisplay = struct
 	double dRecipeSpeed;         // mm/s
 	double dRecipePulseUS;       // us
 };
+//-------------------------------//
+// Counter board settings the scan trigger runs with. SEQ starts with the
+// values the machine was commissioned with (SCANTRIGGER_DEFAULT_* in
+// SEQ04_ScanTrigger.cpp) and the engineer screen can read and change them.
+// A write is refused while a cycle or an output test is running, and SEQ
+// answers a write with the settings it now holds, so the screen can check
+// them rather than assume.
+enum SCANTRIGGER_HWCFG_RESULT
+{
+	SCANTRIGGER_HWCFG_OK    = 0,
+	SCANTRIGGER_HWCFG_BUSY  = 1,   // a cycle or an output test is running
+	SCANTRIGGER_HWCFG_RANGE = 2,   // a value is outside what the board takes
+};
+using _scantriggerhwcfg = struct
+{
+	int          nChannel;         // counter channel, 0 based
+	unsigned int uEncoderInput;    // which of the four encoder inputs feeds it
+	unsigned int uOutPortMask;     // trigger outputs, bit0 = Trigger Out 0
+	double       dEncUnitMM;       // mm per encoder count
+	int          bEncReverse;      // 1 = count the encoder the other way
+	unsigned int uTriggerLevel;    // 0 = low active, 1 = high active
+	unsigned int uDirectionCheck;  // 0 = both, 1 = count up only, 2 = down only
+	double       dWrongWayCounts;  // counts the counter may run backwards
+	                               // during a scan before it is aborted
+	int          nResult;          // SCANTRIGGER_HWCFG_RESULT, on a write's answer
+
+	unsigned int uReserved[8];
+};
+//-------------------------------//
+// What the counter channel is doing right now, for the live monitor.
+using _scantriggercounter = struct
+{
+	int    bRead;            // 1 when the board answered the position read
+	double dEncCount;        // counter position, counts
+	double dEncPosMM;        // the same in mm
+	int    nTriggerCount;    // pulses counted, -1 when the board cannot say
+	int    nOutput;          // trigger output pin: 1 high, 0 low, -1 unknown
+	double dArmCount;        // counter position when the last scan armed
+	double dBlockLowerCnt;   // trigger block, counts (index 51)
+	double dBlockUpperCnt;   // trigger block, counts (index 52)
+	int    nState;           // SCANTRIGGER_STATE
+
+	unsigned int uReserved[8];
+};
+//-------------------------------//
+// Counter clear. Refused, like a settings write, unless the cycle is idle.
+enum SCANTRIGGER_CNTCLR_MODE
+{
+	SCANTRIGGER_CNTCLR_TRIGGER_COUNT = 0,   // zero the pulse counter
+	SCANTRIGGER_CNTCLR_ENC_TO_AXIS   = 1,   // set the counter to the axis position
+};
+using _scantriggercntclr = struct
+{
+	int nMode;               // SCANTRIGGER_CNTCLR_MODE
+	int nResult;             // SCANTRIGGER_HWCFG_RESULT, on the answer
+};
+//-------------------------------//
+// VISION handshake. With nUse set, a scan stops at the start position
+// (SCANTRIGGER_WAIT_VISION) until the MMI says its line scan grabber is
+// running and waiting for the lines (nReady), and aborts when that does not
+// come within SCANTRIGGER_VISION_WAIT_MS: a scan the camera is not taking is
+// a scan for nothing. A ready is good for one scan; SEQ clears it when the
+// scan ends, done or aborted. SEQ answers a write with what it now holds.
+using _scantriggervision = struct
+{
+	int          nUse;             // 1 = scans wait for VISION
+	int          nReady;           // 1 = VISION is waiting for the lines, 0 = not,
+	                               // -1 = leave it (a refresh of nUse only)
+	int          nLineCount;       // lines VISION is set up to take, for the log
+
+	unsigned int uReserved[5];
+};
 using _arg = union
 {
     BYTE		Buffer[12000];
@@ -557,6 +632,10 @@ using _arg = union
 	_rearpkcenteroffset RearPkCenterOffset;
 	_scantriggerrecipe  ScanTriggerRecipe;
 	_scantriggerdisplay ScanTriggerDisplay;
+	_scantriggerhwcfg   ScanTriggerHwCfg;
+	_scantriggercounter ScanTriggerCounter;
+	_scantriggercntclr  ScanTriggerCntClr;
+	_scantriggervision  ScanTriggerVision;
 };
 
 //-------------------------------//
@@ -649,6 +728,11 @@ enum TCmdType {
 	CMD_WRITE_SCANTRIGGER_START,
 	CMD_WRITE_SCANTRIGGER_STOP,
 	CMD_WRITE_SCANTRIGGER_TEST,
+	CMD_READ_SCANTRIGGER_COUNTER,
+	CMD_WRITE_SCANTRIGGER_CNTCLR,
+	CMD_READ_SCANTRIGGER_HWCFG,
+	CMD_WRITE_SCANTRIGGER_HWCFG,
+	CMD_WRITE_SCANTRIGGER_VISION,
 
 	CMD_PROGRAMEXIT	= 199,
 };
@@ -906,6 +990,173 @@ public:
 		ZeroMemory(pRxBuffer, sizeof(TMemCommand));
 		ZeroMemory(pTxBuffer, sizeof(TMemCommand));
 	}
+};
+
+//-------------------------------//
+// SEQ -> MMI events.
+//
+// The command channel above is half duplex: MMI writes a request, SEQ
+// answers in the same slot, and SEQ never starts a conversation. Anything
+// SEQ wants MMI to know had to wait for MMI to poll for it.
+//
+// This is a second, separate channel for that direction: a ring of event
+// records in its own named mapping, written by SEQ and read by MMI, with an
+// auto-reset named event set on every push so MMI can wait on it instead of
+// polling. It shares nothing with the command channel, so the existing
+// commands are untouched by it.
+//
+// One thread in each program uses its end: SEQ pushes, MMI pops. A ring MMI
+// has fallen SEQ_EVENT_SLOTS behind on drops the newest event and counts it
+// in nLost rather than overwriting events MMI has not read.
+//-------------------------------//
+enum SEQ_EVENT_CODE
+{
+	SEQ_EVENT_NONE              = 0,
+	SEQ_EVENT_ALARM             = 1,  // nArg[0] alarm code now on top (0 = clear), nArg[1] the one before
+	SEQ_EVENT_RUN_STATE         = 2,  // nArg[0] 1 = auto run, 0 = stopped
+	SEQ_EVENT_SYSTEM_INIT       = 3,  // nArg[0] dm.SystemInitialize now, nArg[1] before
+	SEQ_EVENT_SCANTRIGGER_STATE = 4,  // nArg[0] scan trigger state now, nArg[1] before
+	SEQ_EVENT_TEXT              = 5,  // strText: a line for the MMI log
+};
+
+#define SEQ_EVENT_SLOTS     256
+#define SEQ_EVENT_TEXT_LEN  128
+#define SEQ_EVENT_MAGIC     0x53455145UL   // "SEQE"
+#define SEQ_EVENT_MAP_NAME  L"/SMEMORY/SEQEVENT"
+#define SEQ_EVENT_SIGNAL    L"/EVENT/SEQEVENT"
+
+using _seqevent = struct
+{
+	DWORD dwSerial;                    // 1, 2, 3 ... in the order SEQ raised them
+	DWORD dwCode;                      // SEQ_EVENT_CODE
+	DWORD dwTick;                      // GetTickCount() in SEQ when raised
+	int   nArg[4];
+	char  strText[SEQ_EVENT_TEXT_LEN];
+};
+
+using TSeqEventRing = struct
+{
+	DWORD         dwMagic;             // SEQ_EVENT_MAGIC once set up
+	DWORD         dwSize;              // sizeof(TSeqEventRing): SEQ and DLL built from the same header
+	volatile LONG nWritten;            // events SEQ has put in, ever
+	volatile LONG nRead;               // events MMI has taken out, ever
+	volatile LONG nLost;               // events dropped on a full ring
+	_seqevent     Slot[SEQ_EVENT_SLOTS];
+};
+
+class SEQ_EVENT_CHANNEL
+{
+private:
+	HANDLE         hMap;
+	HANDLE         hSignal;
+	TSeqEventRing* pRing;
+
+public:
+	SEQ_EVENT_CHANNEL() : hMap(nullptr), hSignal(nullptr), pRing(nullptr) {}
+	~SEQ_EVENT_CHANNEL() { Close(); }
+
+	bool IsOpen() const { return pRing != nullptr; }
+
+	// SEQ opens with bConsumer false, MMI with true. Whichever comes first
+	// makes the ring. MMI starts reading from what SEQ writes next: events
+	// raised before MMI was there describe a state MMI reads anyway.
+	bool Open(bool bConsumer)
+	{
+		if (IsOpen()) return true;
+
+		hMap = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(TSeqEventRing), SEQ_EVENT_MAP_NAME);
+		if (hMap == nullptr) return false;
+		bool bMade = (GetLastError() != ERROR_ALREADY_EXISTS);
+
+		pRing = static_cast<TSeqEventRing*>(MapViewOfFile(hMap, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(TSeqEventRing)));
+		hSignal = CreateEventW(nullptr, FALSE, FALSE, SEQ_EVENT_SIGNAL);
+		if (pRing == nullptr || hSignal == nullptr)
+		{
+			Close();
+			return false;
+		}
+
+		if (bMade || pRing->dwMagic != SEQ_EVENT_MAGIC)
+		{
+			ZeroMemory(pRing, sizeof(TSeqEventRing));
+			pRing->dwSize = sizeof(TSeqEventRing);
+			InterlockedExchange((volatile LONG*)&pRing->dwMagic, (LONG)SEQ_EVENT_MAGIC);
+		}
+		else if (pRing->dwSize != sizeof(TSeqEventRing))
+		{
+			Close();
+			return false;
+		}
+
+		if (bConsumer)
+		{
+			InterlockedExchange(&pRing->nRead, pRing->nWritten);
+		}
+		return true;
+	}
+
+	void Close()
+	{
+		if (pRing != nullptr)   { UnmapViewOfFile(pRing); pRing = nullptr; }
+		if (hMap != nullptr)    { CloseHandle(hMap);      hMap = nullptr; }
+		if (hSignal != nullptr) { CloseHandle(hSignal);   hSignal = nullptr; }
+	}
+
+	// SEQ side.
+	bool Push(DWORD dwCode, int nArg0 = 0, int nArg1 = 0, int nArg2 = 0, int nArg3 = 0, const char* pszText = nullptr)
+	{
+		if (!IsOpen()) return false;
+
+		DWORD dwWritten = (DWORD)pRing->nWritten;
+		DWORD dwRead = (DWORD)pRing->nRead;
+		if (dwWritten - dwRead >= SEQ_EVENT_SLOTS)
+		{
+			InterlockedIncrement(&pRing->nLost);
+			return false;
+		}
+
+		_seqevent* e = &pRing->Slot[dwWritten % SEQ_EVENT_SLOTS];
+		e->dwSerial = dwWritten + 1;
+		e->dwCode = dwCode;
+		e->dwTick = GetTickCount();
+		e->nArg[0] = nArg0;
+		e->nArg[1] = nArg1;
+		e->nArg[2] = nArg2;
+		e->nArg[3] = nArg3;
+		if (pszText != nullptr) strncpy_s(e->strText, SEQ_EVENT_TEXT_LEN, pszText, _TRUNCATE);
+		else                    e->strText[0] = '\0';
+
+		// InterlockedExchange is a full fence: the record is complete before
+		// MMI can see the count move.
+		InterlockedExchange(&pRing->nWritten, (LONG)(dwWritten + 1));
+		SetEvent(hSignal);
+		return true;
+	}
+
+	// MMI side. False when there is nothing to read.
+	bool Pop(_seqevent& e)
+	{
+		if (!IsOpen()) return false;
+
+		// Reading the count through an interlocked call fences it, so the
+		// record read after it is the one SEQ finished writing.
+		DWORD dwRead = (DWORD)pRing->nRead;
+		DWORD dwWritten = (DWORD)InterlockedCompareExchange(&pRing->nWritten, 0, 0);
+		if (dwRead == dwWritten) return false;
+
+		e = pRing->Slot[dwRead % SEQ_EVENT_SLOTS];
+		InterlockedExchange(&pRing->nRead, (LONG)(dwRead + 1));
+		return true;
+	}
+
+	// MMI side: waits until SEQ pushes or the time runs out.
+	bool Wait(DWORD dwMilliseconds)
+	{
+		if (!IsOpen()) return false;
+		return WaitForSingleObject(hSignal, dwMilliseconds) == WAIT_OBJECT_0;
+	}
+
+	LONG Lost() const { return IsOpen() ? pRing->nLost : 0; }
 };
 
 //class CRTT_RUN_CHECK
