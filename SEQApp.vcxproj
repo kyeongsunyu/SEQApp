@@ -377,28 +377,32 @@ if exist "C:\Program Files (x86)\EzSoftware UC\AXL(Library)\Library\64Bit\EzBasi
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <!-- Writes SEQApp\Func\GitStamp.h before every compile, so the console says
-       which commit the running executable was built from. ContinueOnError
-       throughout: a machine without git on PATH, or a tree that was unpacked
-       rather than cloned, gets "no-git" and still builds. The file is rewritten
-       every time on purpose - that is what forces BuildStamp.cpp to recompile,
-       which is what keeps __DATE__ and __TIME__ from going stale. -->
+       which commit the running executable was built from.
+
+       ExitCode, not just ContinueOnError. ConsoleToMSBuild captures stderr as
+       well as stdout, so when git is not on PATH the property holds the shell's
+       "is not recognized as an internal or external command" message - and the
+       first version of this wrote that into the header, quotes, newlines and
+       all, which is a compile error in six places. The output is used only when
+       git actually ran and returned 0; anything else is "no-git", and the build
+       time below still says whether the binary is fresh.
+
+       Rewritten every build on purpose: that is what makes BuildStamp.cpp
+       recompile, which is what keeps __DATE__ and __TIME__ honest. -->
   <Target Name="GitStamp" BeforeTargets="ClCompile">
     <Exec Command="git rev-parse --short HEAD" WorkingDirectory="$(ProjectDir)"
-          ConsoleToMSBuild="true" ContinueOnError="true" StandardOutputImportance="low"
-          StandardErrorImportance="low">
-      <Output TaskParameter="ConsoleOutput" PropertyName="SeqGitHash" />
-    </Exec>
-    <Exec Command="git status --porcelain --untracked-files=no" WorkingDirectory="$(ProjectDir)"
-          ConsoleToMSBuild="true" ContinueOnError="true" StandardOutputImportance="low"
-          StandardErrorImportance="low">
-      <Output TaskParameter="ConsoleOutput" PropertyName="SeqGitDirty" />
+          ConsoleToMSBuild="true" ContinueOnError="true"
+          StandardOutputImportance="low" StandardErrorImportance="low"
+          IgnoreStandardErrorWarningFormat="true">
+      <Output TaskParameter="ConsoleOutput" PropertyName="SeqGitOut" />
+      <Output TaskParameter="ExitCode" PropertyName="SeqGitExit" />
     </Exec>
     <PropertyGroup>
-      <SeqGitHash Condition="'$(SeqGitHash)' == ''">no-git</SeqGitHash>
-      <SeqGitMark Condition="'$(SeqGitDirty)' != ''">+local-edits</SeqGitMark>
+      <SeqGitDesc>no-git</SeqGitDesc>
+      <SeqGitDesc Condition="'$(SeqGitExit)' == '0' and '$(SeqGitOut)' != ''">$(SeqGitOut.Trim())</SeqGitDesc>
     </PropertyGroup>
     <WriteLinesToFile File="$(ProjectDir)SEQApp\Func\GitStamp.h"
-                      Lines="#pragma once;#define SEQAPP_GIT_DESC &quot;$(SeqGitHash)$(SeqGitMark)&quot;"
+                      Lines="#pragma once;#define SEQAPP_GIT_DESC &quot;$(SeqGitDesc)&quot;"
                       Overwrite="true" WriteOnlyWhenDifferent="false" ContinueOnError="true" />
   </Target>
   <ImportGroup Label="ExtensionTargets">
