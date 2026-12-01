@@ -80,6 +80,9 @@ CAjinTrigger::CAjinTrigger()
 {
 	ResolveOptionalAxc();
 
+	// Nothing has been armed yet, so nothing is counting.
+	m_bTimerCountConfirmed = false;
+
 	// Stays zero unless a counter module actually reports channels, so every
 	// periodic mode call refuses instead of driving a channel that is not there.
 	lCntChannelCounts = 0;
@@ -905,22 +908,51 @@ bool CAjinTrigger::StartTimerTrigger(const PERIODIC_TRIG_CFG& cfg, double* dpAct
 	//  start still carries that jitter, but a scan that begins a fraction of a
 	//  millimetre late is an image offset, while one with the wrong number of
 	//  lines is an image of the wrong size.
+	//< Confirmed, not merely written. The first version treated a successful
+	//  write as a working count and a failed READBACK as nothing at all:
+	//
+	//      if (readback succeeded && value is wrong) -> refuse
+	//
+	//  so when the readback itself failed, the arm went on to announce
+	//  "stopping after exactly N pulses" and the cycle switched off its own
+	//  position close, which is the only other thing bounding the scan.
+	//
+	//  On this board that is exactly what happens. The write returns success,
+	//  the immediate readback does not, and ReportChannelConfig a few lines
+	//  later reads 18 back from a register that was handed 24673. Command 244
+	//  is not the pulse count here, or this AXL does not reach it - AXL 4.2.0.2
+	//  has none of the six optional AXC calls either.
+	//
+	//  So the count is treated as what it is: an optimisation that may not be
+	//  available. It never refuses a scan - a scan bounded by the software
+	//  window is worse than one bounded by hardware, not useless - and the
+	//  cycle asks TimerCountConfirmed() before trusting it.
+	m_bTimerCountConfirmed = false;
 	if (cfg.lTriggerCount > 0) {
 		const DWORD dwCountCmd = (DWORD)(244 + ch);
 		dwCode = AxcKeSetCommandData32(ch, dwCountCmd, (DWORD)cfg.lTriggerCount);
 		if (dwCode != AXT_RT_SUCCESS) {
-			printf("StartTimerTrigger: AxcKeSetCommandData32(ch%ld, %lu, %ld) failed,"
-				   " code %lu - the pulse count cannot be bounded on this board\n",
+			printf("[TRIGGER] ch%ld : AxcKeSetCommandData32(%lu, %ld) failed, code %lu."
+				   " The board will not stop itself; the cycle closes the window.\n",
 				   ch, dwCountCmd, cfg.lTriggerCount, dwCode);
-			return false;
 		}
-
-		DWORD dwGotCount = 0;
-		if (AXT_RT_SUCCESS == AxcKeGetCommandData32(ch, dwCountCmd, &dwGotCount) &&
-			dwGotCount != (DWORD)cfg.lTriggerCount) {
-			printf("StartTimerTrigger: wrote %ld pulses to command %lu, reads back %lu\n",
-				   cfg.lTriggerCount, dwCountCmd, dwGotCount);
-			return false;
+		else {
+			DWORD dwGotCount = 0;
+			const DWORD dwReadCode = AxcKeGetCommandData32(ch, dwCountCmd, &dwGotCount);
+			if (dwReadCode != AXT_RT_SUCCESS) {
+				printf("[TRIGGER] ch%ld : wrote %ld pulses to command %lu but cannot read"
+					   " it back (code %lu), so it is not relied on. The cycle closes"
+					   " the window.\n", ch, cfg.lTriggerCount, dwCountCmd, dwReadCode);
+			}
+			else if (dwGotCount != (DWORD)cfg.lTriggerCount) {
+				printf("[TRIGGER] ch%ld : wrote %ld pulses to command %lu, reads back %lu."
+					   " Command %lu is not the pulse count on this board, so it is not"
+					   " relied on. The cycle closes the window.\n",
+					   ch, cfg.lTriggerCount, dwCountCmd, dwGotCount, dwCountCmd);
+			}
+			else {
+				m_bTimerCountConfirmed = true;
+			}
 		}
 	}
 
@@ -931,12 +963,19 @@ bool CAjinTrigger::StartTimerTrigger(const PERIODIC_TRIG_CFG& cfg, double* dpAct
 	// Configured, not started. Enabling here would start the pulse train while
 	// the stage is still approaching, and in this mode the hardware has no
 	// block to keep those pulses out of the image.
-	if (cfg.lTriggerCount > 0) {
+	if (m_bTimerCountConfirmed) {
 		printf("Timer trigger ch%ld : %.2f Hz, period %.3f us, pulse %.2f us (%.1f %% duty),"
 			   " stopping after exactly %ld pulses. Not started - the cycle opens the"
 			   " window at the block entry.\n",
 			   ch, dGotHz, dPeriodUS, cfg.dPulseWidthUS,
 			   cfg.dPulseWidthUS / dPeriodUS * 100.0, cfg.lTriggerCount);
+	}
+	else if (cfg.lTriggerCount > 0) {
+		printf("Timer trigger ch%ld : %.2f Hz, period %.3f us, pulse %.2f us (%.1f %% duty)."
+			   " The board is NOT counting the pulses, so the cycle both opens and closes"
+			   " the window and both edges carry one pass of jitter.\n",
+			   ch, dGotHz, dPeriodUS, cfg.dPulseWidthUS,
+			   cfg.dPulseWidthUS / dPeriodUS * 100.0);
 	}
 	else {
 		printf("Timer trigger ch%ld : %.2f Hz, period %.3f us, pulse %.2f us (%.1f %% duty),"

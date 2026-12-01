@@ -1,4 +1,5 @@
 ﻿#include "..\pch.h"
+#include "..\Func\BuildStamp.h"
 #include "..\SEQAppDlg.h"
 #include "..\SeqMain\CLASS_Main.h"
 //#include "..\Tools\Spline\Bezier.h"
@@ -66,10 +67,14 @@ UINT CSeqMain::SEQ_Main_Thread(LPVOID param)
 	
 	printf("Sequence Start\n");
 
-	// When this file was compiled. Twice now a screen full of wrong numbers has
-	// been a stale executable rather than wrong arithmetic, and there was no way
-	// to tell the two apart from the outside. Now there is.
-	printf("[BUILD] SEQApp compiled %s %s\n", __DATE__, __TIME__);
+	// Which binary this is. Twice now a screen full of wrong numbers has been a
+	// stale executable rather than wrong arithmetic, and there was no way to
+	// tell the two apart from the outside.
+	//
+	// The commit comes with it, because a date alone cannot say which fix is in
+	// the build - the last stale-build hunt turned on recognising that a printf
+	// had been reworded three commits earlier.
+	SeqAppPrintBuildStamp();
 
 	sprintf(strFileLog, "%s", "Sequence Start");
 	LOG_TRACE(strFileLog);

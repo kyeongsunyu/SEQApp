@@ -2,7 +2,6 @@
 #include "CLASS_Main.h"
 #include "DEFINE_GVX.h"
 #include "..\Tools\TinyXML\tinyxml2.h"
-#include "..\Func\BuildStamp.h"
 
 
 using namespace tinyxml2;
@@ -238,10 +237,6 @@ void CSeqMain::InitMemory(void)
 
 void CSeqMain::InitSequence(void)
 {
-	// First thing on the console, before anything can fail: which binary this
-	// is. Every other line below is only worth reading once that is known.
-	SeqAppPrintBuildStamp();
-
 	//pgm_check.Check();
 
 	pFileLog = new CFileLog;

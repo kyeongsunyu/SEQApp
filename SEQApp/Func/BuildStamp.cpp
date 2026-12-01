@@ -23,7 +23,5 @@ const char* SeqAppBuildStamp(void)
 
 void SeqAppPrintBuildStamp(void)
 {
-	printf("==========================================================\n");
 	printf("[BUILD] SEQApp  %s\n", SeqAppBuildStamp());
-	printf("==========================================================\n");
 }

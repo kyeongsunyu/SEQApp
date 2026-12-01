@@ -1176,9 +1176,17 @@ void CSeqMain::ScanTriggerC(void)
 						}
 					}
 				}
-				else if (ScanTriggerDisplay.nLineCount <= 0 &&
+				else if ((ScanTriggerDisplay.nLineCount <= 0 ||
+						  !AjinTrigger->TimerCountConfirmed()) &&
 						 dPosMM >= ScanTriggerDisplay.dTrigEnd) {
 					// Only when the board is NOT counting the pulses itself.
+					//
+					// "Not counting" now includes the case this board is in:
+					// the count register was written and does not hold the
+					// value, so nothing in hardware ends the burst. Skipping
+					// the close there let the trigger run from Trig Start all
+					// the way to Motion End - 18.97 mm of pulses where 17.00
+					// was asked for, about 2,900 lines too many.
 					//
 					// With Timer Mode (Count) the board stops after exactly
 					// nLineCount pulses, and closing the window on position cut

@@ -1,4 +1,4 @@
-#ifndef _TRIGGER_H_
+﻿#ifndef _TRIGGER_H_
 #define _TRIGGER_H_
 
 #include <Windows.h>
@@ -87,6 +87,8 @@ struct PERIODIC_TRIG_CFG
 class CAjinTrigger
 {
 private:
+	bool m_bTimerCountConfirmed;
+
 	long lCntChannelCounts;
 
 	// True when dPitch is a whole number of encoder counts. Reports the count
@@ -159,6 +161,11 @@ public:
 	// the one requested, which keeps the resulting speed inside what the
 	// operator entered.
 	bool StartTimerTrigger(const PERIODIC_TRIG_CFG& cfg, double* dpActualRateHz = NULL);
+
+	// Whether the last timer arm got the board to accept and hold a pulse count.
+	// False means nothing in hardware ends the burst and the cycle has to close
+	// its own window - see StartTimerTrigger.
+	bool TimerCountConfirmed(void) const { return m_bTimerCountConfirmed; }
 	bool SetTimerRunning(long lChannelNo, bool bRun);
 	bool StopTimerTrigger(long lChannelNo);
 
