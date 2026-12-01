@@ -262,6 +262,7 @@ if exist "C:\Program Files (x86)\EzSoftware UC\AXL(Library)\Library\64Bit\EzBasi
     <ClInclude Include="SEQApp\Comm\CLASS_Serial.h" />
     <ClInclude Include="SEQApp\Comm\CLASS_TcpClient.h" />
     <ClInclude Include="SEQApp\framework.h" />
+    <ClInclude Include="SEQApp\Func\BuildStamp.h" />
     <ClInclude Include="SEQApp\Func\CLASS_IOError.h" />
     <ClInclude Include="SEQApp\Func\CLASS_OnePulse.h" />
     <ClInclude Include="SEQApp\Func\CLASS_TIMER.h" />
@@ -304,6 +305,7 @@ if exist "C:\Program Files (x86)\EzSoftware UC\AXL(Library)\Library\64Bit\EzBasi
     <ClCompile Include="SEQApp\Comm\CLASS_ComPacket.cpp" />
     <ClCompile Include="SEQApp\Comm\CLASS_Serial.cpp" />
     <ClCompile Include="SEQApp\Comm\CLASS_TcpClient.cpp" />
+    <ClCompile Include="SEQApp\Func\BuildStamp.cpp" />
     <ClCompile Include="SEQApp\Func\CLASS_IOError.cpp" />
     <ClCompile Include="SEQApp\Func\ENV_CalVelocity.cpp" />
     <ClCompile Include="SEQApp\Hardware\CLASS_AjinCounter.cpp" />
@@ -374,6 +376,31 @@ if exist "C:\Program Files (x86)\EzSoftware UC\AXL(Library)\Library\64Bit\EzBasi
     <ResourceCompile Include="SEQApp\SEQApp.rc" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+  <!-- Writes SEQApp\Func\GitStamp.h before every compile, so the console says
+       which commit the running executable was built from. ContinueOnError
+       throughout: a machine without git on PATH, or a tree that was unpacked
+       rather than cloned, gets "no-git" and still builds. The file is rewritten
+       every time on purpose - that is what forces BuildStamp.cpp to recompile,
+       which is what keeps __DATE__ and __TIME__ from going stale. -->
+  <Target Name="GitStamp" BeforeTargets="ClCompile">
+    <Exec Command="git rev-parse --short HEAD" WorkingDirectory="$(ProjectDir)"
+          ConsoleToMSBuild="true" ContinueOnError="true" StandardOutputImportance="low"
+          StandardErrorImportance="low">
+      <Output TaskParameter="ConsoleOutput" PropertyName="SeqGitHash" />
+    </Exec>
+    <Exec Command="git status --porcelain --untracked-files=no" WorkingDirectory="$(ProjectDir)"
+          ConsoleToMSBuild="true" ContinueOnError="true" StandardOutputImportance="low"
+          StandardErrorImportance="low">
+      <Output TaskParameter="ConsoleOutput" PropertyName="SeqGitDirty" />
+    </Exec>
+    <PropertyGroup>
+      <SeqGitHash Condition="'$(SeqGitHash)' == ''">no-git</SeqGitHash>
+      <SeqGitMark Condition="'$(SeqGitDirty)' != ''">+local-edits</SeqGitMark>
+    </PropertyGroup>
+    <WriteLinesToFile File="$(ProjectDir)SEQApp\Func\GitStamp.h"
+                      Lines="#pragma once;#define SEQAPP_GIT_DESC &quot;$(SeqGitHash)$(SeqGitMark)&quot;"
+                      Overwrite="true" WriteOnlyWhenDifferent="false" ContinueOnError="true" />
+  </Target>
   <ImportGroup Label="ExtensionTargets">
   </ImportGroup>
 </Project>

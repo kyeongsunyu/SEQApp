@@ -361,3 +361,5 @@ MigrationBackup/
 
 # Fody - auto-generated XML schema
 FodyWeavers.xsd
+# Written before every compile by the GitStamp target in SEQApp.vcxproj.
+SEQApp/Func/GitStamp.h
