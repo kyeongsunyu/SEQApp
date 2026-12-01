@@ -45,6 +45,24 @@ static const double SCANTRIGGER_ENC_UNIT_MM = 0.001;       // 1 um
 // the recipe already assumes.
 static const bool   SCANTRIGGER_ENC_REVERSE = true;
 
+// Whether the counter channel has an encoder on its input at all.
+//
+// It had one when the measurement above was made: the stage was a linear motor
+// and its linear scale fed this channel. X is now a 5-phase stepper and the
+// scale went with the linear motor, so AxcStatusGetActPos sits wherever
+// ResetScanOrigin preset it and never moves again.
+//
+// That matters because timer mode opens its window on position. With the
+// counter frozen below Trig Start the window never opens: SetTimerRunning(true)
+// is never called, AxcTriggerSetEnable stays 0, and not one pulse leaves the
+// board - while the motor runs the whole move and the cycle finishes DONE with
+// zero triggers, which is exactly what the panel showed.
+//
+// With this false the window is driven from the axis instead, and the encoder
+// checks that have nothing left to check are skipped rather than reported as
+// faults.
+static const bool   SCANTRIGGER_HAS_ENCODER = false;
+
 // How far the counter may run the wrong way before the scan is called off,
 // in counts. Large enough not to trip on a count of dither at the start.
 static const double SCANTRIGGER_WRONG_WAY_COUNTS = 200.0;
@@ -174,6 +192,48 @@ static CRtTimer  g_tmScanTriggerTest;
 static int       g_nScanTriggerTestStep = 0;
 static bool      g_bScanTriggerTestHigh = false;
 
+static CAjinMotor* ScanTriggerAxis(void);
+
+//////////////////////////////////////////////////////////////////////////
+// Where the stage is, in mm, for the trigger window and the log.
+//
+// With an encoder this is the counter's position, which is what the recipe's
+// block limits are written against. Without one it is the axis's command
+// counter: on a stepper that counter IS the position - AXM counts the pulses
+// it has sent, the train is quartz accurate unless steps are lost, and nothing
+// else on the machine knows any better.
+//
+// CommandPosition rather than ActualPosition on purpose. CAjinMotor already
+// mirrors one into the other for an axis declared without feedback, but that
+// depends on [EncType = 0] being right in MotorConfig.xml; if it says 1 while
+// no encoder is fitted, ActualPosition is AXM's own frozen encoder counter and
+// the window would never open - the very fault this is fixing. Reading the
+// command counter cannot be wrong in that way.
+static bool ScanTriggerPosMM(double* dpMM)
+{
+	if (dpMM == NULL) {
+		return false;
+	}
+	*dpMM = 0.0;
+
+	if (SCANTRIGGER_HAS_ENCODER) {
+		double dCounts = 0.0;
+		if (AjinTrigger == NULL ||
+			!AjinTrigger->GetActPos(SCANTRIGGER_CHANNEL, &dCounts)) {
+			return false;
+		}
+		*dpMM = dCounts * SCANTRIGGER_ENC_UNIT_MM;
+		return true;
+	}
+
+	CAjinMotor* pAxis = ScanTriggerAxis();
+	if (pAxis == NULL || pAxis->MMI_PulseRate == 0) {
+		return false;
+	}
+	*dpMM = (double)pAxis->CommandPosition / (double)pAxis->MMI_PulseRate;
+	return true;
+}
+
 //////////////////////////////////////////////////////////////////////////
 // One line of "what is the counter doing right now". Called while the scan
 // runs and again at each end of it.
@@ -209,10 +269,25 @@ static void ScanTriggerLogCounter(const char* pszWhen)
 		sprintf(szTail + strlen(szTail), "  out %s", bOut ? "HIGH" : "low");
 	}
 
-	printf("[SCANTRIGGER] %-8s enc %.0f counts = %.4f mm%s%s\n",
+	// The axis position is what the timer window is opened on when there is no
+	// encoder, so it is printed beside the counter rather than instead of it:
+	// a frozen counter next to a moving axis is the whole diagnosis in one line.
+	double dUseMM = 0.0;
+	const bool bUse = ScanTriggerPosMM(&dUseMM);
+
+	char szPos[64];
+	if (bUse) {
+		sprintf(szPos, "  pos %.4f mm (%s)", dUseMM,
+				SCANTRIGGER_HAS_ENCODER ? "counter" : "axis");
+	}
+	else {
+		strcpy(szPos, "  pos unreadable");
+	}
+
+	printf("[SCANTRIGGER] %-8s enc %.0f counts = %.4f mm%s%s%s\n",
 		   (pszWhen != NULL) ? pszWhen : "",
 		   dPos, dPos * SCANTRIGGER_ENC_UNIT_MM, bPos ? "" : " (read failed)",
-		   szTail);
+		   szPos, szTail);
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -846,7 +921,11 @@ void CSeqMain::ScanTriggerC(void)
 		// block limits mean anything.
 		// The counter works in raw encoder counts - AxcMotSetMoveUnitPerPulse is
 		// CN2CH-only and does nothing on this board - so the preset is in counts.
-		if (!AjinTrigger->ResetScanOrigin(SCANTRIGGER_CHANNEL,
+		// Only when something drives the counter. With no encoder on the
+		// channel the preset is a write to a register that will never change
+		// again, and failing it is no reason to refuse the scan.
+		if (SCANTRIGGER_HAS_ENCODER &&
+			!AjinTrigger->ResetScanOrigin(SCANTRIGGER_CHANNEL,
 										  ScanTriggerDisplay.dMotionStart / SCANTRIGGER_ENC_UNIT_MM)) {
 			ScanTriggerAbort("could not preset the counter position");
 			break;
@@ -990,25 +1069,27 @@ void CSeqMain::ScanTriggerC(void)
 		// A counter running away from the block will never produce a trigger,
 		// so say so now rather than after the whole scan has been made.
 		{
+			// The wrong-way test is the counter's own, so it only means something
+			// while a counter is being driven.
 			double dNow = 0.0;
-			const bool bGotPos = AjinTrigger->GetActPos(SCANTRIGGER_CHANNEL, &dNow);
-
-			if (bGotPos && (dNow - g_dScanTriggerEncArm) < -SCANTRIGGER_WRONG_WAY_COUNTS) {
+			if (SCANTRIGGER_HAS_ENCODER &&
+				AjinTrigger->GetActPos(SCANTRIGGER_CHANNEL, &dNow) &&
+				(dNow - g_dScanTriggerEncArm) < -SCANTRIGGER_WRONG_WAY_COUNTS) {
 				ScanTriggerAbort("the counter is running away from the block;"
 								 " the encoder direction is inverted");
 				break;
 			}
 
+			double dPosMM = 0.0;
+			const bool bGotPos = ScanTriggerPosMM(&dPosMM);
+
 			// Timer mode has no block. The hardware will free run from the
 			// moment it is enabled, so this is where the window is opened and
-			// closed, one cycle pass at a time. The counter is read anyway for
-			// the log, so the comparison costs nothing - but the edges land
-			// wherever the pass happened to fall, which is the accuracy this
-			// mode trades away and is why the position at each switch is
-			// recorded and reported at the end.
+			// closed, one cycle pass at a time. The edges land wherever the pass
+			// happened to fall, which is the accuracy this mode trades away and
+			// is why the position at each switch is recorded and reported at the
+			// end.
 			if (bGotPos && ScanTriggerIsTimerMode()) {
-				const double dPosMM = dNow * SCANTRIGGER_ENC_UNIT_MM;
-
 				if (!g_bScanTriggerTimerOn) {
 					if (dPosMM >= ScanTriggerDisplay.dTrigStart &&
 						dPosMM <  ScanTriggerDisplay.dTrigEnd) {
@@ -1058,11 +1139,11 @@ void CSeqMain::ScanTriggerC(void)
 		// dTrigEnd, so the pulse train is still running. Shut it off before
 		// anything else.
 		if (ScanTriggerIsTimerMode() && g_bScanTriggerTimerOn) {
-			double dNow = 0.0;
+			double dOffMM = 0.0;
 			AjinTrigger->SetTimerRunning(SCANTRIGGER_CHANNEL, false);
 			g_bScanTriggerTimerOn = false;
-			if (AjinTrigger->GetActPos(SCANTRIGGER_CHANNEL, &dNow)) {
-				g_dScanTriggerTimerOffAt = dNow * SCANTRIGGER_ENC_UNIT_MM;
+			if (ScanTriggerPosMM(&dOffMM)) {
+				g_dScanTriggerTimerOffAt = dOffMM;
 			}
 		}
 
@@ -1077,7 +1158,15 @@ void CSeqMain::ScanTriggerC(void)
 		AjinTrigger->ReportChannelConfig(SCANTRIGGER_CHANNEL, "end of scan");
 
 		double dEncEnd = 0.0;
-		if (AjinTrigger->GetActPos(SCANTRIGGER_CHANNEL, &dEncEnd)) {
+		if (!SCANTRIGGER_HAS_ENCODER) {
+			// Saying "the encoder is not reaching this channel" about a channel
+			// that was never given one sends the next person looking for a wiring
+			// fault instead of reading the line below it.
+			printf("[SCANTRIGGER] no encoder on this channel; the window ran on the"
+				   " axis position. The counter reading above is the preset, not a"
+				   " measurement.\n");
+		}
+		else if (AjinTrigger->GetActPos(SCANTRIGGER_CHANNEL, &dEncEnd)) {
 			const double dEncTravel = (dEncEnd - g_dScanTriggerEncArm) * SCANTRIGGER_ENC_UNIT_MM;
 			const double dCmdTravel = ScanTriggerDisplay.dMotionEnd - ScanTriggerDisplay.dMotionStart;
 
