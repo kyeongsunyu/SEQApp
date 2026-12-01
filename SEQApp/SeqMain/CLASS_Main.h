@@ -518,6 +518,10 @@ public:
 	// setting bit.ScanTriggerRun, the C function runs while that bit is set.
 	void ScanTriggerM(void);
 	void ScanTriggerC(void);
+	// The ten console lines and the file log that describe a start. Called on
+	// the first cycle pass, not from the MMI command handler - see the note on
+	// g_bScanTriggerReportPending.
+	void ScanTriggerReportStart(void);
 	// Recomputes ScanTriggerDisplay from ScanTriggerRecipe. Returns
 	// SCANTRIGGER_VALIDATE_OK when the
 	// recipe can be run. Safe to call whenever the MMI changes a value.

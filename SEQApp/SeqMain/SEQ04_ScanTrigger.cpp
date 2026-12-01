@@ -190,6 +190,18 @@ static CRtTimer  g_tmScanTriggerSettle;
 static CRtTimer  g_tmScanTriggerLog;
 
 // Set once the axis has actually been seen moving in SCANTRIGGER_WAIT_END.
+// The start report is ten console lines and a file log. It used to run inside
+// ScanTriggerM, and ScanTriggerM runs inside the MMI command handler: SEQ
+// answers the MMI only after the handler returns. A START that SEQ really did
+// take could therefore miss the MMI's 500 ms reply window and come back to the
+// operator as NO LINK - and the MMI, believing the command never arrived,
+// cancelled VISION's arming and stopped the grabber for a scan that was
+// already moving. That is a scan with no image and no reason given.
+//
+// The handler now only validates and sets the state. The report is printed on
+// the first pass of the cycle instead, where nothing is waiting on it.
+static bool      g_bScanTriggerReportPending = false;
+
 static bool      g_bScanTriggerMoving = false;
 static CRtTimer  g_tmScanTriggerMoveStart;
 
@@ -744,6 +756,16 @@ void CSeqMain::ScanTriggerM(void)
 	// the one that produced it, so a recipe with a different rate falls back to
 	// the estimate until ARM has asked the board again.
 
+	// Not printed here: see g_bScanTriggerReportPending. The MMI is waiting on
+	// this handler to return, and ten console lines plus a file log are enough
+	// to lose its reply window.
+	g_bScanTriggerReportPending = true;
+}
+
+//////////////////////////////////////////////////////////////////////////
+// What the cycle is about to do, printed once on its first pass.
+void CSeqMain::ScanTriggerReportStart(void)
+{
 	printf("[SCANTRIGGER] move %.4f -> %.4f mm [idx %d..%d],"
 		   " trigger %.4f .. %.4f mm [idx %d..%d], run-up %.3f mm, run-out %.3f mm\n",
 		   ScanTriggerDisplay.dMotionStart, ScanTriggerDisplay.dMotionEnd,
@@ -935,6 +957,10 @@ void CSeqMain::ScanTriggerC(void)
 	switch (g_nScanTriggerState)
 	{
 	case SCANTRIGGER_GOTO_START:
+		if (g_bScanTriggerReportPending) {
+			g_bScanTriggerReportPending = false;
+			ScanTriggerReportStart();
+		}
 		// Approach at the scan speed. The trigger block is not armed yet, so
 		// nothing is exposed on the way in.
 		pAxis->Speed = ScanTriggerDisplay.dSpeed * dRate;
