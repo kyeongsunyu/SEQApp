@@ -950,6 +950,14 @@ void CSeqMain::ScanTriggerC(void)
 		// the number of lines is exact however late the cycle closes the
 		// window. Ignored by the periodic path, which gets its end from the
 		// block.
+		// Timer Mode (Count): bound the burst to exactly this many pulses.
+		//
+		// Ajinextek's guide lists Timer Mode (Count) as a mode of its OWN, and
+		// this writes its count register while AxcTriggerSetFunction still says
+		// plain timer mode. If the board treats the two as different modes, the
+		// count may be what is holding the output off. Set this to 0 and
+		// rebuild to run timer mode free of it - the window still bounds the
+		// scan, less exactly.
 		cfg.lTriggerCount    = ScanTriggerDisplay.nLineCount;
 		cfg.dwTriggerLevel   = 1;
 		cfg.dwDirectionCheck = 1;          // count up only, the scan direction

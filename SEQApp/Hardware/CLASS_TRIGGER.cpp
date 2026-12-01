@@ -682,6 +682,22 @@ bool CAjinTrigger::StopPeriodicTrigger(long lChannelNo)
 static const double TIMER_FREQ_MIN_HZ = 1.0;
 static const double TIMER_FREQ_MAX_HZ = 500000.0;
 
+// The function number that selects timer mode, and the one thing about this
+// path that has never been confirmed by a pulse.
+//
+// AXC.h heads the SIO-HPC4 list "0x01 : timer mode". Ajinextek's counter
+// trigger guide shows AxcTriggerSetFunction(0, 0) in both of its SIO-HPC4
+// timer examples. 0x01 was chosen because the guide's examples are visibly
+// copy-pasted and its Period Mode example carries the wrong comment.
+//
+// The register readback settles only that the write took: bits[5:4] come back
+// as whatever was written, which proves nothing about what the silicon does
+// with it. Periodic mode at 0x03 is proven by a scope; timer mode has never
+// produced a pulse on this machine, so if everything else checks out this
+// number is the remaining candidate. Set it to 0x00 and rebuild to try the
+// guide's value - the log says which one is in use.
+static const DWORD  TIMER_FUNCTION = 0x01;
+
 
 bool CAjinTrigger::StartTimerTrigger(const PERIODIC_TRIG_CFG& cfg, double* dpActualRateHz)
 {
@@ -738,20 +754,23 @@ bool CAjinTrigger::StartTimerTrigger(const PERIODIC_TRIG_CFG& cfg, double* dpAct
 	//  the hardware, and AxcTriggerGetFunction reports what the API believes -
 	//  so a wrong number here shows up as the two disagreeing rather than as a
 	//  scan that quietly does something else.
-	DWORD dwCode = AxcTriggerSetFunction(ch, 0x01);
+	DWORD dwCode = AxcTriggerSetFunction(ch, TIMER_FUNCTION);
 	if (dwCode != AXT_RT_SUCCESS) {
-		printf("StartTimerTrigger: AxcTriggerSetFunction(ch%ld, 0x01) failed, code %lu.\n"
+		printf("StartTimerTrigger: AxcTriggerSetFunction(ch%ld, 0x%02lX) failed, code %lu.\n"
 			   "  Timer mode is documented for SIO-HPC4 in both AXC.h and Ajinextek's"
 			   " counter trigger guide, so a refusal here is this board's answer.\n"
-			   "  The guide's own examples use 0x00 for it - if that is what this board"
-			   " wants, this is where it says so.\n", ch, dwCode);
+			   "  TIMER_FUNCTION in CLASS_TRIGGER.cpp is where the other value is tried.\n",
+			   ch, TIMER_FUNCTION, dwCode);
 		return false;
 	}
+	printf("[TRIGGER] ch%ld : timer mode selected with AxcTriggerSetFunction = 0x%02lX"
+		   " (TIMER_FUNCTION; the guide's examples use 0x00, AXC.h says 0x01)\n",
+		   ch, TIMER_FUNCTION);
 
 	DWORD dwGotMode = 0xFFFFFFFF;
-	if (AXT_RT_SUCCESS == AxcTriggerGetFunction(ch, &dwGotMode) && dwGotMode != 0x01) {
-		printf("StartTimerTrigger: wrote mode 0x01, AxcTriggerGetFunction reads 0x%lX.\n",
-			   dwGotMode);
+	if (AXT_RT_SUCCESS == AxcTriggerGetFunction(ch, &dwGotMode) && dwGotMode != TIMER_FUNCTION) {
+		printf("StartTimerTrigger: wrote mode 0x%02lX, AxcTriggerGetFunction reads 0x%lX.\n",
+			   TIMER_FUNCTION, dwGotMode);
 	}
 
 	//< The same register write. Ajinextek's guide gives it for every SIO-HPC4
