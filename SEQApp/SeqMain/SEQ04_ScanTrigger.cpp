@@ -202,6 +202,10 @@ static CRtTimer  g_tmScanTriggerLog;
 // the first pass of the cycle instead, where nothing is waiting on it.
 static bool      g_bScanTriggerReportPending = false;
 
+// Which round trip is running, counted from 1. One cycle is forward through
+// the trigger block and back to the start position. 0 while nothing runs.
+static int       g_nScanTriggerCycle = 0;
+
 static bool      g_bScanTriggerMoving = false;
 static CRtTimer  g_tmScanTriggerMoveStart;
 
@@ -243,6 +247,34 @@ static int       g_nScanTriggerLastCount = -1;
 static CRtTimer  g_tmScanTriggerTest;
 static int       g_nScanTriggerTestStep = 0;
 static bool      g_bScanTriggerTestHigh = false;
+
+//////////////////////////////////////////////////////////////////////////
+// How many round trips this recipe asks for.
+//
+// Always at least one. A recipe from a build that does not know about
+// uCycles leaves it zero, and that has to mean "run once", not "run never".
+static int ScanTriggerCycleCount(void)
+{
+	unsigned int uCycles = ScanTriggerRecipe.uCycles;
+
+	if (uCycles < SCANTRIGGER_CYCLES_MIN) uCycles = SCANTRIGGER_CYCLES_MIN;
+	if (uCycles > SCANTRIGGER_CYCLES_MAX) uCycles = SCANTRIGGER_CYCLES_MAX;
+
+	return (int)uCycles;
+}
+
+//////////////////////////////////////////////////////////////////////////
+// True when the cycle should wait for VISION before triggering.
+//
+// Two things have to agree. The recipe has to say USE, and the MMI has to
+// have told us its scan link is on. Either one off and the stage runs on its
+// own - which is the whole point of SKIP.
+static bool ScanTriggerVisionWanted(void)
+{
+	if (ScanTriggerRecipe.uVisionMode == (unsigned int)SCANTRIGGER_VISION_SKIP) return false;
+
+	return (g_nScanTriggerVisionUse != 0);
+}
 
 static CAjinMotor* ScanTriggerAxis(void);
 
@@ -489,6 +521,26 @@ int CSeqMain::ScanTriggerValidate(void)
 	ScanTriggerDisplay.dRecipeSpeed   = ScanTriggerRecipe.dSpeed;
 	ScanTriggerDisplay.dRecipePulseUS = ScanTriggerRecipe.dPulseWidthUS;
 
+	// Echoed for the same reason as the three above, and nCycle is carried
+	// through so a poll during a repeat run can say which one is going.
+	ScanTriggerDisplay.nVisionMode = (int)ScanTriggerRecipe.uVisionMode;
+	ScanTriggerDisplay.nCycleCount = ScanTriggerCycleCount();
+	ScanTriggerDisplay.nCycle      = g_nScanTriggerCycle;
+
+	if (ScanTriggerRecipe.uCycles > SCANTRIGGER_CYCLES_MAX) {
+		ScanTriggerDisplay.nValidateCode = SCANTRIGGER_VALIDATE_CYCLES;
+		return ScanTriggerDisplay.nValidateCode;
+	}
+
+	// More than one round trip is a test of the motion, and VISION is armed
+	// for one scan only: the grabber takes its single frame on the first pass
+	// and every pass after it would run with nothing recording. That is a run
+	// that looks right and is not, so it is refused rather than allowed.
+	if (ScanTriggerCycleCount() > 1 && ScanTriggerVisionWanted()) {
+		ScanTriggerDisplay.nValidateCode = SCANTRIGGER_VALIDATE_CYCLES;
+		return ScanTriggerDisplay.nValidateCode;
+	}
+
 	CAjinMotor* pAxis = ScanTriggerAxis();
 	if (pAxis == NULL) {
 		ScanTriggerDisplay.nValidateCode = SCANTRIGGER_VALIDATE_AXIS;
@@ -672,10 +724,12 @@ void CSeqMain::ScanTriggerSetRecipe(const _scantriggerrecipe& rcp)
 	g_dScanTriggerTimerHz = 0.0;
 
 	printf("[SCANTRIGGER] recipe: %s, pitch %.6f mm, speed %.4f mm/s,"
-		   " pulse %.2f us, axis %u\n",
+		   " pulse %.2f us, axis %u, VISION %s, %d round trip(s)\n",
 		   ScanTriggerIsTimerMode() ? "TIMER" : "PERIODIC",
 		   ScanTriggerRecipe.dPitch, ScanTriggerRecipe.dSpeed,
-		   ScanTriggerRecipe.dPulseWidthUS, ScanTriggerRecipe.uAxisNo);
+		   ScanTriggerRecipe.dPulseWidthUS, ScanTriggerRecipe.uAxisNo,
+		   (ScanTriggerRecipe.uVisionMode == (unsigned int)SCANTRIGGER_VISION_SKIP) ? "SKIP" : "USE",
+		   ScanTriggerCycleCount());
 
 	ScanTriggerValidate();
 
@@ -748,6 +802,9 @@ void CSeqMain::ScanTriggerM(void)
 		return;
 	}
 
+	g_nScanTriggerCycle = 1;
+	ScanTriggerDisplay.nCycle = g_nScanTriggerCycle;
+
 	g_nScanTriggerState = SCANTRIGGER_GOTO_START;
 	ScanTriggerDisplay.nState = g_nScanTriggerState;
 	bit.ScanTriggerRun = 1;
@@ -800,6 +857,11 @@ void CSeqMain::ScanTriggerReportStart(void)
 		printf("[SCANTRIGGER] periodic: the pitch rounds to %.6f mm, %+.1f nm per line.\n",
 			   ScanTriggerDisplay.dPitchAchieved, ScanTriggerDisplay.dPitchErrorNM);
 	}
+
+	printf("[SCANTRIGGER] VISION %s, %d round trip(s)\n",
+		   ScanTriggerVisionWanted() ? "waited for"
+									 : "skipped - the stage runs on its own",
+		   ScanTriggerCycleCount());
 
 	// The distance the stage has to get up to speed in, against the distance it
 	// needs. Accel is set to Speed * 5 in the RUN state below.
@@ -977,7 +1039,7 @@ void CSeqMain::ScanTriggerC(void)
 			break;
 		}
 		if (g_tmScanTriggerSettle.TimeOvermS(SCANTRIGGER_SETTLE_MS)) {
-			if (g_nScanTriggerVisionUse) {
+			if (ScanTriggerVisionWanted()) {
 				g_tmScanTriggerVision.SetTime();
 				g_nScanTriggerState = SCANTRIGGER_WAIT_VISION;
 			}
@@ -991,8 +1053,8 @@ void CSeqMain::ScanTriggerC(void)
 		// The grabber has to be taking lines before the first trigger, or the
 		// start of the scan is lost. Nothing is armed yet, so waiting here
 		// costs only time.
-		if (!g_nScanTriggerVisionUse || g_nScanTriggerVisionReady) {
-			if (g_nScanTriggerVisionUse) {
+		if (!ScanTriggerVisionWanted() || g_nScanTriggerVisionReady) {
+			if (ScanTriggerVisionWanted()) {
 				printf("[SCANTRIGGER] VISION ready for %d lines (scan has %d)\n",
 					   g_nScanTriggerVisionLines, ScanTriggerDisplay.nLineCount);
 			}
@@ -1398,7 +1460,24 @@ void CSeqMain::ScanTriggerC(void)
 		}
 
 		if (pAxis->IsStop) {
-			g_nScanTriggerState = SCANTRIGGER_DONE;
+			// One round trip is over: forward through the block, then back to
+			// the start. Go round again if the recipe asked for more.
+			//
+			// GOTO_START commands a move to a position the stage is already
+			// at. That is a move of no length, which WAIT_START is happy with:
+			// it waits for the settle time and carries on.
+			if (g_nScanTriggerCycle < ScanTriggerCycleCount()) {
+				g_nScanTriggerCycle++;
+				ScanTriggerDisplay.nCycle = g_nScanTriggerCycle;
+
+				printf("[SCANTRIGGER] round trip %d of %d\n",
+					   g_nScanTriggerCycle, ScanTriggerCycleCount());
+
+				g_nScanTriggerState = SCANTRIGGER_GOTO_START;
+			}
+			else {
+				g_nScanTriggerState = SCANTRIGGER_DONE;
+			}
 		}
 		break;
 
@@ -1429,7 +1508,11 @@ void CSeqMain::ScanTriggerC(void)
 				   ScanTriggerDisplay.nLineCount);
 		}
 
-		sprintf(strFileLog, "%s", "Scan finished");
+		if (ScanTriggerCycleCount() > 1) {
+			printf("[SCANTRIGGER] %d round trips done\n", g_nScanTriggerCycle);
+		}
+
+		sprintf(strFileLog, "Scan finished, %d round trip(s)", g_nScanTriggerCycle);
 		LOG_TRACE(strFileLog);
 
 		// The MMI cannot poll fast enough to catch the end of a scan, so tell it,
