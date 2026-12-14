@@ -232,6 +232,10 @@ static double    g_dScanTriggerTimerHz   = 0.0;
 static bool      g_bScanTriggerTimerOn   = false;
 static double    g_dScanTriggerTimerOnAt  = 0.0;
 static double    g_dScanTriggerTimerOffAt = 0.0;
+// Started when the window opens. The window closes once it has been open for
+// nLineCount pulses' worth of time - see the close in SCANTRIGGER_RUN.
+static CRtTimer  g_tmScanTriggerTimerOn;
+static double    g_dScanTriggerTimerOpenS = 0.0;   // how long it stayed open
 
 // Counter position when the block was armed, so the travel the counter saw can
 // be compared against the travel that was commanded.
@@ -1117,6 +1121,7 @@ void CSeqMain::ScanTriggerC(void)
 		g_bScanTriggerTimerOn    = false;
 		g_dScanTriggerTimerOnAt  = 0.0;
 		g_dScanTriggerTimerOffAt = 0.0;
+		g_dScanTriggerTimerOpenS = 0.0;
 
 		if (ScanTriggerIsTimerMode()) {
 			// Configured but not started: the pulse train free runs, so
@@ -1253,6 +1258,7 @@ void CSeqMain::ScanTriggerC(void)
 					if (dPosMM >= ScanTriggerDisplay.dTrigStart &&
 						dPosMM <  ScanTriggerDisplay.dTrigEnd) {
 						if (AjinTrigger->SetTimerRunning(ScanTriggerChannel(), true)) {
+							g_tmScanTriggerTimerOn.SetTime();
 							g_bScanTriggerTimerOn   = true;
 							g_dScanTriggerTimerOnAt = dPosMM;
 							ScanTriggerLogCounter("trig on");
@@ -1264,33 +1270,53 @@ void CSeqMain::ScanTriggerC(void)
 						}
 					}
 				}
-				else if ((ScanTriggerDisplay.nLineCount <= 0 ||
-						  !AjinTrigger->TimerCountConfirmed()) &&
-						 dPosMM >= ScanTriggerDisplay.dTrigEnd) {
-					// Only when the board is NOT counting the pulses itself.
+				else {
+					// The window is closed here, always, by this cycle.
 					//
-					// "Not counting" now includes the case this board is in:
-					// the count register was written and does not hold the
-					// value, so nothing in hardware ends the burst. Skipping
-					// the close there let the trigger run from Trig Start all
-					// the way to Motion End - 18.97 mm of pulses where 17.00
-					// was asked for, about 2,900 lines too many.
+					// It used to be left to the board whenever the count
+					// register read back the value written to it
+					// (TimerCountConfirmed). Reading back is not stopping:
+					// on 2026-12-14 the register held 25,937, the board kept
+					// going, and the trigger ran from Trig Start to the stop at
+					// Motion End - 45,255 pulses, the VISION grabber counted
+					// them - with DISARM the only thing that switched it off.
+					// Pulses outside Trig Start .. Trig End are not wanted at
+					// all, so the board's count is now at most a second stop.
 					//
-					// With Timer Mode (Count) the board stops after exactly
-					// nLineCount pulses, and closing the window on position cut
-					// that short: the window opened 0.191 mm late, so the last
-					// pulses were still to come when the stage reached Trig End,
-					// and 130 of 126,743 lines were thrown away. That is the
-					// size error this mode exists to prevent - a window that
-					// opens late should shift the image, not shorten it.
+					// Two tests, whichever comes first:
 					//
-					// The run-out past Trig End is there to absorb exactly this.
-					// DISARM switches the trigger off when the move ends, which
-					// is the backstop.
-					AjinTrigger->SetTimerRunning(ScanTriggerChannel(), false);
-					g_bScanTriggerTimerOn    = false;
-					g_dScanTriggerTimerOffAt = dPosMM;
-					ScanTriggerLogCounter("trig off");
+					//  - time: open for nLineCount periods of the board's rate.
+					//    That is the line count asked for, whatever pass the
+					//    window happened to open on, so a late open shifts the
+					//    image instead of shortening it (closing on Trig End
+					//    alone threw away 130 of 126,743 lines once, and a
+					//    short scan never fills the VISION buffer).
+					//
+					//  - position: Trig End, moved on by however late the
+					//    window opened. At the commanded speed the time test
+					//    gets there first; this one holds when the speed does
+					//    not, and caps the run past Trig End at the open's own
+					//    lateness - one cycle pass, not the whole run-out.
+					//
+					// Either way the close lands on a cycle pass, so it is late
+					// by up to one pass, the same as the open.
+					const double dRateHz = ScanTriggerDisplay.dLineRate;
+					const bool bTimeUp =
+						ScanTriggerDisplay.nLineCount > 0 && dRateHz > 0.0 &&
+						g_tmScanTriggerTimerOn.GetTimeDiff() >=
+							(double)ScanTriggerDisplay.nLineCount / dRateHz;
+					const double dLateMM = g_dScanTriggerTimerOnAt - ScanTriggerDisplay.dTrigStart;
+					const bool bPastEnd =
+						dPosMM >= ScanTriggerDisplay.dTrigEnd + (dLateMM > 0.0 ? dLateMM : 0.0);
+
+					if (bTimeUp || bPastEnd) {
+						g_dScanTriggerTimerOpenS = g_tmScanTriggerTimerOn.GetTimeDiff();
+						AjinTrigger->SetTimerRunning(ScanTriggerChannel(), false);
+						g_bScanTriggerTimerOn    = false;
+						g_dScanTriggerTimerOffAt = dPosMM;
+						ScanTriggerLogCounter(bTimeUp ? "trig off, line count reached"
+													  : "trig off, past Trig End");
+					}
 				}
 			}
 		}
@@ -1307,6 +1333,7 @@ void CSeqMain::ScanTriggerC(void)
 		// anything else.
 		if (ScanTriggerIsTimerMode() && g_bScanTriggerTimerOn) {
 			double dOffMM = 0.0;
+			g_dScanTriggerTimerOpenS = g_tmScanTriggerTimerOn.GetTimeDiff();
 			AjinTrigger->SetTimerRunning(ScanTriggerChannel(), false);
 			g_bScanTriggerTimerOn = false;
 			if (ScanTriggerPosMM(&dOffMM)) {
@@ -1374,6 +1401,17 @@ void CSeqMain::ScanTriggerC(void)
 				   " asked for %.4f .. %.4f mm = %.4f mm\n",
 				   g_dScanTriggerTimerOnAt, g_dScanTriggerTimerOffAt, dSpanMM,
 				   ScanTriggerDisplay.dTrigStart, ScanTriggerDisplay.dTrigEnd, dWantMM);
+
+			// In the file log too: the console is gone once the window closes.
+			// The pulses are the open time at the board's rate, since this AXL
+			// cannot count them.
+			sprintf(strFileLog, "Scan trigger window %.4f .. %.4f mm (asked %.4f .. %.4f),"
+					" open %.4f s = about %.0f pulses, %d lines asked",
+					g_dScanTriggerTimerOnAt, g_dScanTriggerTimerOffAt,
+					ScanTriggerDisplay.dTrigStart, ScanTriggerDisplay.dTrigEnd,
+					g_dScanTriggerTimerOpenS, g_dScanTriggerTimerOpenS * ScanTriggerDisplay.dLineRate,
+					ScanTriggerDisplay.nLineCount);
+			LOG_TRACE(strFileLog);
 
 			if (ScanTriggerDisplay.dPitchAchieved > 0.0) {
 				// The pulse count is bounded in hardware, so this is not a line
