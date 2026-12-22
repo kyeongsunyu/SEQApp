@@ -230,6 +230,12 @@ static CRtTimer  g_tmScanTriggerMoveStart;
 static double    g_dScanTriggerTimerHz   = 0.0;
 
 static bool      g_bScanTriggerTimerOn   = false;
+// The window has opened and closed once in this scan; it is never opened again.
+// The close on the line count lands a little before Trig End (it did at -0.05 mm
+// on 2026-12-22 11:26), still inside Trig Start .. Trig End, so the next cycle
+// opened the window a second time and ran it to the stop at Motion End: 2,977
+// pulses past the scan, all dropped by the full VISION buffer.
+static bool      g_bScanTriggerTimerDone = false;
 static double    g_dScanTriggerTimerOnAt  = 0.0;
 static double    g_dScanTriggerTimerOffAt = 0.0;
 // Started when the window opens. The window closes once it has been open for
@@ -1119,6 +1125,7 @@ void CSeqMain::ScanTriggerC(void)
 		cfg.bEncReverse      = (g_ScanTriggerHw.bEncReverse != 0);
 
 		g_bScanTriggerTimerOn    = false;
+		g_bScanTriggerTimerDone  = false;
 		g_dScanTriggerTimerOnAt  = 0.0;
 		g_dScanTriggerTimerOffAt = 0.0;
 		g_dScanTriggerTimerOpenS = 0.0;
@@ -1255,7 +1262,8 @@ void CSeqMain::ScanTriggerC(void)
 			// end.
 			if (bGotPos && ScanTriggerIsTimerMode()) {
 				if (!g_bScanTriggerTimerOn) {
-					if (dPosMM >= ScanTriggerDisplay.dTrigStart &&
+					if (!g_bScanTriggerTimerDone &&
+						dPosMM >= ScanTriggerDisplay.dTrigStart &&
 						dPosMM <  ScanTriggerDisplay.dTrigEnd) {
 						if (AjinTrigger->SetTimerRunning(ScanTriggerChannel(), true)) {
 							g_tmScanTriggerTimerOn.SetTime();
@@ -1313,6 +1321,7 @@ void CSeqMain::ScanTriggerC(void)
 						g_dScanTriggerTimerOpenS = g_tmScanTriggerTimerOn.GetTimeDiff();
 						AjinTrigger->SetTimerRunning(ScanTriggerChannel(), false);
 						g_bScanTriggerTimerOn    = false;
+						g_bScanTriggerTimerDone  = true;
 						g_dScanTriggerTimerOffAt = dPosMM;
 						ScanTriggerLogCounter(bTimeUp ? "trig off, line count reached"
 													  : "trig off, past Trig End");
